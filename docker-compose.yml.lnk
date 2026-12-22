@@ -1,0 +1,555 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: andymetermind
+      POSTGRES_PASSWORD: localdev
+      POSTGRES_DB: andymetermind
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    depends_on:
+      - db
+    environment:
+      DATABASE_URL: postgres://andymetermind:localdev@db:5432/andymetermind
+      JWT_SECRET: local-dev-secret-change-in-prod
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
+FROM node:20-alpine
+WORKDIR /app
+COPY server/package.json ./
+RUN npm install
+COPY server/ ./
+COPY web/ /app/web/
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+       {
+  "name": "andymetermind-api",
+  "type": "module",
+  "scripts": { "start": "node src/index.js" },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "decimal.js": "^10.4.3",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.11.5"
+  }
+}
+import pg from 'pg';
+
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL ||
+    'postgres://andymetermind:localdev@db:5432/andymetermind',
+});
+
+export const q = (text, params) => pool.query(text, params);
+-- Idempotent: safe to run on every boot.
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email VARCHAR(255) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tariffs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  customer_class TEXT NOT NULL,
+  currency CHAR(3) NOT NULL DEFAULT 'GHS',
+  effective_from DATE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tariff_blocks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tariff_id UUID NOT NULL REFERENCES tariffs(id) ON DELETE CASCADE,
+  block_order INT NOT NULL,
+  up_to_kwh DECIMAL(10,2),
+  rate_per_kwh DECIMAL(10,4) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tariff_charges (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tariff_id UUID NOT NULL REFERENCES tariffs(id) ON DELETE CASCADE,
+  charge_type TEXT NOT NULL,
+  description TEXT,
+  application TEXT NOT NULL,
+  value DECIMAL(10,4) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT,
+  customer_class TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS readings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  meter_id UUID NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+  reading_kwh DECIMAL(12,2) NOT NULL CHECK (reading_kwh >= 0),
+  reading_date DATE NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  UNIQUE (meter_id, reading_date)
+);
+
+CREATE TABLE IF NOT EXISTS audits (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  meter_id UUID NOT NULL REFERENCES meters(id),
+  period_start DATE NOT NULL,
+  period_end DATE NOT NULL,
+  kwh_consumed DECIMAL(12,2),
+  expected_amount DECIMAL(12,2),
+  breakdown JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ====== SAMPLE SEED DATA ======
+INSERT INTO tariffs (id, name, customer_class, effective_from) VALUES
+  ('a0000000-0000-0000-0000-000000000001','SAMPLE Residential Q1','residential','2024-01-01'),
+  ('a0000000-0000-0000-0000-000000000002','SAMPLE Residential Q3','residential','2024-07-01'),
+  ('a0000000-0000-0000-0000-000000000003','SAMPLE Non-Residential','non-residential','2024-01-01')
+ON CONFLICT DO NOTHING;
+
+INSERT INTO tariff_blocks (tariff_id, block_order, up_to_kwh, rate_per_kwh) VALUES
+  ('a0000000-0000-0000-0000-000000000001',1,50,0.6569),
+  ('a0000000-0000-0000-0000-000000000001',2,150,0.9410),
+  ('a0000000-0000-0000-0000-000000000002',1,50,0.7102),
+  ('a0000000-0000-0000-0000-000000000002',2,150,1.0130),
+  ('a0000000-0000-0000-0000-000000000003',1,300,1.4671),
+  ('a0000000-0000-0000-0000-000000000003',2,NULL,1.5511)
+ON CONFLICT DO NOTHING;
+
+INSERT INTO tariff_charges (tariff_id, charge_type, description, application, value) VALUES
+  ('a0000000-0000-0000-0000-000000000001','fixed','Service charge','flat',3.10),
+  ('a0000000-0000-0000-0000-000000000001','levy','Electrification levy','percent_energy',0.02),
+  ('a0000000-0000-0000-0000-000000000001','vat','VAT','percent_subtotal',0.1577),
+  ('a0000000-0000-0000-0000-000000000002','fixed','Service charge','flat',3.10),
+  ('a0000000-0000-0000-0000-000000000002','levy','Electrification levy','percent_energy',0.02),
+  ('a0000000-0000-0000-0000-000000000002','vat','VAT','percent_subtotal',0.1577),
+  ('a0000000-0000-0000-0000-000000000003','fixed','Service charge','flat',3.10),
+  ('a0000000-0000-0000-0000-000000000003','vat','VAT','percent_subtotal',0.15)
+ON CONFLICT DO NOTHING;
+import Decimal from 'decimal.js';
+Decimal.set({ precision: 20 });
+
+export class AuditError extends Error {
+  constructor(code, msg) { super(msg); this.code = code; }
+}
+
+const daysBetween = (a, b) =>
+  Math.round((new Date(b) - new Date(a)) / 86400000);
+
+const isoDayBefore = (d) => {
+  const dt = new Date(d); dt.setUTCDate(dt.getUTCDate() - 1);
+  return dt.toISOString().slice(0, 10);
+};
+
+function valueAt(readings, date) {
+  if (readings.length < 2)
+    throw new AuditError('NO_READINGS', 'Need at least 2 readings');
+  const extrapolate = (r0, r1, d) => {
+    const rate = new Decimal(r1.reading_kwh).minus(r0.reading_kwh)
+      .div(daysBetween(r0.reading_date, r1.reading_date));
+    return new Decimal(r0.reading_kwh)
+      .plus(rate.times(daysBetween(r0.reading_date, d)));
+  };
+  let idx = readings.findIndex(r => r.reading_date > date);
+  if (idx === -1) return extrapolate(readings.at(-2), readings.at(-1), date);
+  if (idx === 0)  return extrapolate(readings[0], readings[1], date);
+  return extrapolate(readings[idx - 1], readings[idx], date);
+}
+
+function segmentByTariff(periodStart, periodEnd, versions) {
+  const inEffectAt = (date) =>
+    [...versions].reverse().find(v => v.effective_from <= date) || versions[0];
+  const boundaries = versions.map(v => v.effective_from)
+    .filter(d => d > periodStart && d <= periodEnd);
+  const segments = [];
+  let start = periodStart;
+  for (const b of boundaries) {
+    segments.push({ start, end: isoDayBefore(b), tariff: inEffectAt(start) });
+    start = b;
+  }
+  segments.push({ start, end: periodEnd, tariff: inEffectAt(start) });
+  return segments;
+}
+
+export function priceSegment(kwh, tariff) {
+  const breakdown = [];
+  let runningTotal = new Decimal(0);
+  let remaining = new Decimal(kwh);
+  let previousCeiling = new Decimal(0);
+  let energyTotal = new Decimal(0);
+
+  const blocks = [...tariff.blocks].sort((a, b) => a.block_order - b.block_order);
+  for (const block of blocks) {
+    if (remaining.lte(0)) break;
+    const span = block.up_to_kwh === null ? remaining
+      : Decimal.min(remaining, new Decimal(block.up_to_kwh).minus(previousCeiling));
+    const amount = span.times(block.rate_per_kwh);
+    breakdown.push({ type: 'block',
+      description: `${span} kWh @ ${block.rate_per_kwh}/kWh (${block.up_to_kwh === null ? 'top block' : 'up to ' + block.up_to_kwh})`,
+      amount: amount.toDecimalPlaces(6).toNumber() });
+    energyTotal = energyTotal.plus(amount);
+    runningTotal = runningTotal.plus(amount);
+    remaining = remaining.minus(span);
+    if (block.up_to_kwh !== null) previousCeiling = new Decimal(block.up_to_kwh);
+  }
+
+  const order = ['flat', 'percent_energy', 'percent_subtotal'];
+  const charges = [...tariff.charges].sort((a, b) =>
+    order.indexOf(a.application) - order.indexOf(b.application));
+  for (const charge of charges) {
+    const base = charge.application === 'flat' ? new Decimal(1)
+      : charge.application === 'percent_energy' ? energyTotal : runningTotal;
+    const amount = new Decimal(charge.value).times(base);
+    breakdown.push({ type: charge.charge_type, description: charge.description,
+      amount: amount.toDecimalPlaces(6).toNumber() });
+    runningTotal = runningTotal.plus(amount);
+  }
+  return { breakdown, total: runningTotal.toDecimalPlaces(2).toNumber() };
+}
+
+export function runAudit(rawReadings, periodStart, periodEnd, rawVersions) {
+  const readings = rawReadings.map(r => ({ ...r, reading_date: String(r.reading_date).slice(0, 10) }))
+    .sort((a, b) => a.reading_date.localeCompare(b.reading_date));
+  const versions = rawVersions.map(v => ({ ...v, effective_from: String(v.effective_from).slice(0, 10) }))
+    .sort((a, b) => a.effective_from.localeCompare(b.effective_from));
+
+  if (readings.length < 2)
+    return { kwh_consumed: null, expected_amount: null, confidence: 'no_baseline',
+      message: 'Need at least two readings to compute consumption.', breakdown: [] };
+
+  const startVal = valueAt(readings, periodStart);
+  const endVal = valueAt(readings, periodEnd);
+  const totalKwh = endVal.minus(startVal);
+  if (totalKwh.isNegative())
+    throw new AuditError('METER_ROLLOVER', 'Readings decrease across this period');
+
+  const totalDays = daysBetween(periodStart, periodEnd) + 1;
+  const daily = totalKwh.div(totalDays);
+  const segments = segmentByTariff(periodStart, periodEnd, versions);
+
+  const lines = [];
+  let grand = new Decimal(0), kwhSum = new Decimal(0);
+  for (const seg of segments) {
+    const segDays = daysBetween(seg.start, seg.end) + 1;
+    const segKwh = daily.times(segDays);
+    kwhSum = kwhSum.plus(segKwh);
+    lines.push({ type: 'segment_header',
+      description: `${seg.start} ? ${seg.end} under ${seg.tariff.name}`,
+      kwh: segKwh.toDecimalPlaces(2).toNumber() });
+    const res = priceSegment(segKwh, seg.tariff);
+    lines.push(...res.breakdown);
+    grand = grand.plus(res.total);
+  }
+  return { kwh_consumed: kwhSum.toDecimalPlaces(2).toNumber(),
+    expected_amount: grand.toNumber(), confidence: 'interpolated', breakdown: lines };
+}
+
+export function unitsForAmount(amount, tariff) {
+  const order = ['flat', 'percent_energy', 'percent_subtotal'];
+  const charges = [...tariff.charges].sort((a, b) =>
+    order.indexOf(a.application) - order.indexOf(b.application));
+  const sum = app => charges.filter(c => c.application === app)
+    .reduce((s, c) => s.plus(c.value), new Decimal(0));
+  const flat = sum('flat'), pctE = sum('percent_energy'), pctS = sum('percent_subtotal');
+
+  let budget = new Decimal(amount).div(new Decimal(1).plus(pctS)).minus(flat);
+  if (budget.lte(0))
+    return { units: 0, breakdown: [{ type: 'note',
+      description: 'Entire amount consumed by fixed charges' }] };
+
+  const blocks = [...tariff.blocks].sort((a, b) => a.block_order - b.block_order);
+  let units = new Decimal(0);
+  const breakdown = [];
+  let prevCeil = new Decimal(0);
+  for (const block of blocks) {
+    const effRate = new Decimal(block.rate_per_kwh).times(new Decimal(1).plus(pctE));
+    const span = block.up_to_kwh === null ? budget.div(effRate)
+      : Decimal.min(budget.div(effRate),
+          new Decimal(block.up_to_kwh).minus(prevCeil));
+    const cost = span.times(effRate);
+    units = units.plus(span);
+    breakdown.push({ type: 'block',
+      description: `${span.toDecimalPlaces(4)} kWh @ ${block.rate_per_kwh}/kWh`,
+      amount: cost.toDecimalPlaces(6).toNumber() });
+    budget = budget.minus(cost);
+    if (block.up_to_kwh !== null) prevCeil = new Decimal(block.up_to_kwh);
+    if (budget.lte(0)) break;
+  }
+  return { units: units.toDecimalPlaces(2).toNumber(), breakdown };
+}
+import express from 'express';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { q } from './db.js';
+import { runAudit, unitsForAmount, AuditError } from './tariff-engine.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const app = express();
+app.use(express.json());
+
+const sql = fs.readFileSync(path.join(__dirname, 'init.sql'), 'utf8');
+await q(sql);
+
+const auth = (req, res, next) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  try { req.user = jwt.verify(token, process.env.JWT_SECRET || 'local-dev-secret'); next(); }
+  catch { res.status(401).json({ error: 'Not authenticated' }); }
+};
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+
+app.post('/api/auth/register', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'email and password required' });
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const { rows } = await q(
+      'INSERT INTO users (email, password_hash) VALUES ($1,$2) RETURNING id, email',
+      [email, hash]);
+    const token = jwt.sign({ id: rows[0].id }, process.env.JWT_SECRET || 'local-dev-secret');
+    res.status(201).json({ token, user: rows[0] });
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: 'Email already registered' });
+    throw e;
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  const { rows } = await q('SELECT * FROM users WHERE email = $1', [email]);
+  if (!rows[0] || !(await bcrypt.compare(password, rows[0].password_hash)))
+    return res.status(401).json({ error: 'Invalid credentials' });
+  const token = jwt.sign({ id: rows[0].id }, process.env.JWT_SECRET || 'local-dev-secret');
+  res.json({ token, user: { id: rows[0].id, email: rows[0].email } });
+});
+
+async function tariffVersionsForClass(customerClass) {
+  const { rows: t } = await q(
+    'SELECT * FROM tariffs WHERE customer_class = $1 ORDER BY effective_from', [customerClass]);
+  for (const tariff of t) {
+    const b = await q('SELECT * FROM tariff_blocks WHERE tariff_id = $1 ORDER BY block_order', [tariff.id]);
+    const c = await q('SELECT * FROM tariff_charges WHERE tariff_id = $1', [tariff.id]);
+    tariff.blocks = b.rows; tariff.charges = c.rows;
+  }
+  return t;
+}
+
+app.get('/api/tariffs', async (req, res) => {
+  res.json(await tariffVersionsForClass(req.query.class || 'residential'));
+});
+
+app.get('/api/meters', auth, async (req, res) => {
+  const { rows } = await q('SELECT * FROM meters WHERE user_id = $1', [req.user.id]);
+  res.json(rows);
+});
+
+app.post('/api/meters', auth, async (req, res) => {
+  const { label, customer_class, initial_reading, initial_reading_date } = req.body;
+  const { rows } = await q(
+    'INSERT INTO meters (user_id, label, customer_class) VALUES ($1,$2,$3) RETURNING *',
+    [req.user.id, label || 'My meter', customer_class || 'residential']);
+  const meter = rows[0];
+  if (initial_reading !== undefined)
+    await q('INSERT INTO readings (meter_id, reading_kwh, reading_date) VALUES ($1,$2,$3)',
+      [meter.id, initial_reading, initial_reading_date || new Date().toISOString().slice(0,10)]);
+  res.status(201).json(meter);
+});
+
+app.post('/api/meters/:id/readings', auth, async (req, res) => {
+  const { reading_kwh, reading_date } = req.body;
+  try {
+    const { rows } = await q(
+      'INSERT INTO readings (meter_id, reading_kwh, reading_date) VALUES ($1,$2,$3) RETURNING *',
+      [req.params.id, reading_kwh, reading_date]);
+    res.status(201).json(rows[0]);
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: 'Reading for that date already exists' });
+    throw e;
+  }
+});
+
+app.get('/api/meters/:id/readings', auth, async (req, res) => {
+  const { rows } = await q(
+    'SELECT * FROM readings WHERE meter_id = $1 ORDER BY reading_date', [req.params.id]);
+  res.json(rows);
+});
+
+app.post('/api/meters/:id/audit', auth, async (req, res) => {
+  const { period_start, period_end } = req.body;
+  const meter = (await q('SELECT * FROM meters WHERE id = $1 AND user_id = $2',
+    [req.params.id, req.user.id])).rows[0];
+  if (!meter) return res.status(404).json({ error: 'Meter not found' });
+  if (new Date(period_start) > new Date(period_end))
+    return res.status(400).json({ error: 'period_start must be = period_end' });
+
+  const readings = (await q(
+    'SELECT * FROM readings WHERE meter_id = $1 ORDER BY reading_date', [meter.id])).rows;
+  const versions = await tariffVersionsForClass(meter.customer_class);
+  try {
+    const result = runAudit(readings, period_start, period_end, versions);
+    await q(
+      'INSERT INTO audits (meter_id, period_start, period_end, kwh_consumed, expected_amount, breakdown) VALUES ($1,$2,$3,$4,$5,$6)',
+      [meter.id, period_start, period_end, result.kwh_consumed, result.expected_amount,
+       JSON.stringify(result.breakdown)]);
+    res.json(result);
+  } catch (e) {
+    if (e instanceof AuditError) return res.status(422).json({ error: e.code, message: e.message });
+    throw e;
+  }
+});
+
+app.post('/api/meters/:id/purchase-check', auth, async (req, res) => {
+  const { amount_paid, units_credited, purchase_date } = req.body;
+  const meter = (await q('SELECT * FROM meters WHERE id = $1 AND user_id = $2',
+    [req.params.id, req.user.id])).rows[0];
+  if (!meter) return res.status(404).json({ error: 'Meter not found' });
+  const versions = await tariffVersionsForClass(meter.customer_class);
+  const tariff = [...versions].reverse().find(v => String(v.effective_from).slice(0,10) <= purchase_date) || versions[0];
+  const expected = unitsForAmount(amount_paid, tariff);
+  const disc = Number(units_credited) - expected.units;
+  res.json({
+    tariff_version: tariff.name,
+    expected_units_for_amount: expected.units,
+    actual_units: units_credited,
+    discrepancy_units: Number(disc.toFixed(2)),
+    verdict: disc < -0.05 ? 'UNDER-CREDITED' : disc > 0.05 ? 'OVER-CREDITED' : 'OK',
+    basis: expected.breakdown,
+  });
+});
+
+app.use(express.static(path.join(__dirname, '..', '..', 'web')));
+
+app.listen(process.env.PORT || 3000, () =>
+  console.log(`AndyMeterMind running on :${process.env.PORT || 3000}`));
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AndyMeterMind</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 520px; margin: 0 auto; padding: 1rem; background:#f7f7f7; }
+  h1 { font-size: 1.4rem; }
+  section { background: #fff; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  input, select, button { width: 100%; padding: .6rem; margin: .25rem 0; box-sizing: border-box; font-size: 1rem; }
+  button { background: #0a7d33; color: #fff; border: none; border-radius: 6px; cursor: pointer; }
+  .line { display:flex; justify-content:space-between; padding:.2rem 0; font-size:.9rem; }
+  .line.header { font-weight:bold; border-top:1px solid #ddd; padding-top:.5rem; margin-top:.5rem; }
+  .hero { font-size:1.6rem; font-weight:bold; }
+  .warn { background:#fff3cd; padding:.5rem; border-radius:6px; font-size:.9rem; }
+  #token { font-size:.7rem; word-break:break-all; color:#888; }
+</style>
+</head>
+<body>
+<h1>? AndyMeterMind</h1>
+<p style="font-size:.85rem;color:#555">Know exactly what your electricity should cost. <b>SAMPLE tariff data — verify against PURC before real use.</b></p>
+
+<section id="auth-box">
+  <h3>1. Register / Login</h3>
+  <input id="email" type="email" placeholder="email">
+  <input id="password" type="password" placeholder="password">
+  <button onclick="register()">Register</button>
+  <button onclick="login()">Login</button>
+  <div id="token"></div>
+</section>
+
+<section id="meter-box" style="display:none">
+  <h3>2. Add a meter</h3>
+  <input id="label" placeholder="Label (e.g. Home)">
+  <select id="class1"><option value="residential">Residential</option><option value="non-residential">Non-residential</option></select>
+  <input id="init_reading" type="number" placeholder="Current meter reading (kWh)">
+  <input id="init_date" type="date">
+  <button onclick="addMeter()">Add meter</button>
+</section>
+
+<section id="reading-box" style="display:none">
+  <h3>3. Log a reading</h3>
+  <select id="meter-select"></select>
+  <input id="reading_kwh" type="number" placeholder="Meter reading (kWh)">
+  <input id="reading_date" type="date">
+  <button onclick="addReading()">Save reading</button>
+</section>
+
+<section id="audit-box" style="display:none">
+  <h3>4. Run an audit</h3>
+  <input id="p_start" type="date">
+  <input id="p_end" type="date">
+  <button onclick="runAudit()">Audit this period</button>
+  <button onclick="purchaseCheck()">Check a purchase</button>
+  <input id="amount_paid" type="number" placeholder="Amount paid (?)" style="margin-top:.5rem">
+  <input id="units_credited" type="number" placeholder="Units you received">
+  <div id="result"></div>
+</section>
+
+<script>
+let token = localStorage.getItem('token') || '';
+const api = (path, body) => fetch('/api' + path, {
+  method: body ? 'POST' : 'GET',
+  headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+  body: body ? JSON.stringify(body) : undefined,
+}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j.error + (j.message ? ': ' + j.message : '')); return j; });
+
+function showAuthenticated() {
+  document.getElementById('token').textContent = 'Logged in ? (token saved)';
+  document.getElementById('meter-box').style.display = 'block';
+  refreshMeters();
+}
+async function register() { const r = await api('/auth/register', { email: email.value, password: password.value }); token = r.token; localStorage.setItem('token', token); showAuthenticated(); }
+async function login() { const r = await api('/auth/login', { email: email.value, password: password.value }); token = r.token; localStorage.setItem('token', token); showAuthenticated(); }
+
+async function refreshMeters() {
+  const meters = await api('/meters');
+  const sel = document.getElementById('meter-select');
+  sel.innerHTML = meters.map(m => `<option value="${m.id}">${m.label} (${m.customer_class})</option>`).join('');
+  if (meters.length) { document.getElementById('reading-box').style.display = 'block'; document.getElementById('audit-box').style.display = 'block'; }
+}
+async function addMeter() {
+  const m = await api('/meters', { label: label.value, customer_class: document.getElementById('class1').value, initial_reading: Number(init_reading.value), initial_reading_date: init_date.value });
+  alert('Meter added'); refreshMeters();
+}
+async function addReading() {
+  await api('/meters/' + meter_select.value + '/readings', { reading_kwh: Number(reading_kwh.value), reading_date: reading_date.value });
+  alert('Reading saved');
+}
+async function runAudit() {
+  const r = await api('/meters/' + meter_select.value + '/audit', { period_start: p_start.value, period_end: p_end.value });
+  let html = '';
+  if (r.kwh_consumed === null) html = `<div class="warn">${r.message}</div>`;
+  else {
+    html = `<div class="hero">${r.kwh_consumed} kWh ? should pay ?${r.expected_amount}</div>
+      <div class="warn">Based on ${r.confidence} readings — log readings weekly for exactness.</div>`;
+    for (const l of r.breakdown) html += `<div class="line ${l.type === 'segment_header' ? 'header' : ''}">
+      <span>${l.description || l.type}</span><span>${l.amount ?? l.kwh ?? ''}</span></div>`;
+  }
+  result.innerHTML = html;
+}
+async function purchaseCheck() {
+  const r = await api('/meters/' + meter_select.value + '/purchase-check', {
+    amount_paid: Number(amount_paid.value), units_credited: Number(units_credited.value),
+    purchase_date: p_end.value });
+  result.innerHTML = `<div class="hero">${r.verdict}</div>
+    <div class="line"><span>Should have received</span><span>${r.expected_units_for_amount} kWh</span></div>
+    <div class="line"><span>Actually received</span><span>${r.actual_units} kWh</span></div>
+    <div class="line"><span>Difference</span><span>${r.discrepancy_units} kWh</span></div>
+    <div class="warn">Tariff used: ${r.tariff_version} (SAMPLE data)</div>`;
+}
+if (token) { try { showAuthenticated(); } catch { localStorage.removeItem('token'); } }
+</script>
+</body>
+</html>
